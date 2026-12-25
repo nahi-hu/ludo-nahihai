@@ -10,6 +10,10 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: ludo-production
+  cancel-in-progress: false
+
 jobs:
   test-and-deploy:
     name: Test, Build and Deploy
@@ -26,22 +30,60 @@ jobs:
         run: echo "${{ secrets.GHCR_TOKEN }}" | docker login ghcr.io -u nahi-hu --password-stdin
 
       - name: Build Docker image
-        run: docker build -t ghcr.io/${{ github.repository }}:latest .
-
-      - name: Push Docker image
-        run: docker push ghcr.io/${{ github.repository }}:latest
-
-      - name: Deploy to AWS
         run: |
-          docker pull ghcr.io/${{ github.repository }}:latest
+          docker build \
+            -t ghcr.io/${{ github.repository }}:latest \
+            -t ghcr.io/${{ github.repository }}:${{ github.sha }} .
+
+      - name: Push Docker images
+        run: |
+          docker push ghcr.io/${{ github.repository }}:latest
+          docker push ghcr.io/${{ github.repository }}:${{ github.sha }}
+
+      - name: Deploy with automatic rollback
+        run: |
+          set -e
+
+          NEW_IMAGE="ghcr.io/${{ github.repository }}:${{ github.sha }}"
+          PREVIOUS_IMAGE=$(docker inspect --format='{{.Image}}' ludo-app)
+
+          echo "Previous image: $PREVIOUS_IMAGE"
+          echo "Deploying: $NEW_IMAGE"
+
+          docker pull "$NEW_IMAGE"
+
           docker rm -f ludo-app
-          docker run -d \
+
+          rollback() {
+            echo "Deployment failed. Restoring previous version..."
+            docker rm -f ludo-app 2>/dev/null || true
+            docker run -d \
+              --name ludo-app \
+              -p 127.0.0.1:4173:4173 \
+              --restart unless-stopped \
+              "$PREVIOUS_IMAGE"
+          }
+
+          if docker run -d \
             --name ludo-app \
             -p 127.0.0.1:4173:4173 \
             --restart unless-stopped \
-            ghcr.io/${{ github.repository }}:latest
+            "$NEW_IMAGE"; then
+
+            sleep 10
+
+            if curl -fsS http://127.0.0.1:4173 > /dev/null; then
+              echo "Deployment successful!"
+            else
+              rollback
+              exit 1
+            fi
+
+          else
+            rollback
+            exit 1
+          fi
 
       - name: Verify deployment
         run: |
-          sleep 5
           curl -f http://127.0.0.1:4173
