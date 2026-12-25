@@ -13,7 +13,7 @@ permissions:
 jobs:
   test-and-build:
     name: Test and Build Docker Image
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, aws-docker]
 
     steps:
       - name: Checkout code
