@@ -1,3 +1,4 @@
+
 name: Ludo CI/CD
 
 on:
@@ -5,19 +6,21 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+  packages: write
+
 jobs:
-  test:
-    name: Run Tests
+  test-and-build:
+    name: Test and Build Docker Image
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
       - name: Run tests
-        run: npm test
+        run: docker run --rm -v "$PWD:/app" -w /app node:22-alpine npm test
+
+      - name: Build Docker image
+        run: docker build -t ludo-app:test .
