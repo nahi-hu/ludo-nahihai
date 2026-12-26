@@ -40,13 +40,18 @@ jobs:
           docker push ghcr.io/${{ github.repository }}:latest
           docker push ghcr.io/${{ github.repository }}:${{ github.sha }}
 
-
-      - name: Blue-Green Deploy with Health Check and Rollback
+      - name: Blue-Green Deploy with Automatic Rollback
+        shell: bash
         run: |
           set -Eeuo pipefail
 
           IMAGE="ghcr.io/${{ github.repository }}:${{ github.sha }}"
           UPSTREAM="/etc/nginx/conf.d/ludo-upstream.conf"
+          BACKUP="/tmp/ludo-upstream-backup-${{ github.run_id }}"
+
+          NEW_CONTAINER=""
+          SWITCH_STARTED=false
+          DEPLOYED=false
 
           ACTIVE_PORT=$(sudo sed -nE 's/^[[:space:]]*server 127\.0\.0\.1:([0-9]+);.*/\1/p' "$UPSTREAM" | head -n 1)
 
@@ -64,66 +69,88 @@ jobs:
           echo "Current live port: $ACTIVE_PORT"
           echo "New deployment port: $NEW_PORT"
 
+          sudo cp "$UPSTREAM" "$BACKUP"
+
+          rollback_on_failure() {
+            STATUS=$?
+            trap - EXIT
+
+            if [ "$STATUS" -ne 0 ]; then
+              echo "Deployment failed. Starting automatic rollback..."
+
+              if [ "$SWITCH_STARTED" = "true" ]; then
+                sudo cp "$BACKUP" "$UPSTREAM"
+
+                if sudo nginx -t; then
+                  sudo systemctl reload nginx
+                  echo "Previous Nginx configuration restored."
+                else
+                  echo "CRITICAL: Restored Nginx configuration failed validation."
+                fi
+              fi
+
+              if [ -n "$NEW_CONTAINER" ]; then
+                docker rm -f "$NEW_CONTAINER" 2>/dev/null || true
+              fi
+            fi
+
+            exit "$STATUS"
+          }
+
+          trap rollback_on_failure EXIT
+
           docker pull "$IMAGE"
 
           docker rm -f "$NEW_CONTAINER" 2>/dev/null || true
 
-          if ! docker run -d \
+          docker run -d \
             --name "$NEW_CONTAINER" \
             -p "127.0.0.1:${NEW_PORT}:4173" \
             --restart unless-stopped \
-            "$IMAGE"; then
-            docker rm -f "$NEW_CONTAINER" 2>/dev/null || true
-            exit 1
-          fi
+            "$IMAGE"
 
           HEALTHY=false
 
-          for i in $(seq 1 15); do
-            if curl -fsS "http://127.0.0.1:${NEW_PORT}" > /dev/null; then
+          for i in $(seq 1 30); do
+            HEALTH_STATUS=$(docker inspect \
+              --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' \
+              "$NEW_CONTAINER")
+
+            if [ "$HEALTH_STATUS" = "healthy" ]; then
               HEALTHY=true
               break
             fi
+
+            if [ "$HEALTH_STATUS" = "unhealthy" ] || [ "$HEALTH_STATUS" = "no-healthcheck" ]; then
+              break
+            fi
+
             sleep 2
           done
 
           if [ "$HEALTHY" != "true" ]; then
-            echo "New container health check failed!"
-            docker rm -f "$NEW_CONTAINER" || true
+            echo "New container failed health check!"
             exit 1
           fi
 
           echo "New container is healthy!"
 
-          sudo cp "$UPSTREAM" /tmp/ludo-upstream.backup
+          curl -fsS "http://127.0.0.1:${NEW_PORT}/" > /dev/null
 
-          rollback() {
-            echo "Restoring previous Nginx configuration..."
-            sudo cp /tmp/ludo-upstream.backup "$UPSTREAM"
-            sudo nginx -t
-            sudo systemctl reload nginx
-            docker rm -f "$NEW_CONTAINER" || true
-          }
+          SWITCH_STARTED=true
 
           printf 'upstream ludo_backend {\n    server 127.0.0.1:%s;\n}\n' "$NEW_PORT" | sudo tee "$UPSTREAM" > /dev/null
 
-          if ! sudo nginx -t; then
-            rollback
-            exit 1
-          fi
+          sudo nginx -t
 
-          if ! sudo systemctl reload nginx; then
-            rollback
-            exit 1
-          fi
+          sudo systemctl reload nginx
 
           sleep 3
 
-          if ! curl -fsS http://127.0.0.1/ > /dev/null; then
-            echo "Live verification failed!"
-            rollback
-            exit 1
-          fi
+          curl -fsS http://127.0.0.1/ > /dev/null
+
+          DEPLOYED=true
 
           echo "Blue-Green deployment successful!"
           echo "Live port: $NEW_PORT"
+          echo "Image: $IMAGE"
