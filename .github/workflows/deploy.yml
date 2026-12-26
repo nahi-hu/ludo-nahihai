@@ -40,50 +40,90 @@ jobs:
           docker push ghcr.io/${{ github.repository }}:latest
           docker push ghcr.io/${{ github.repository }}:${{ github.sha }}
 
-      - name: Deploy with automatic rollback
+
+      - name: Blue-Green Deploy with Health Check and Rollback
         run: |
-          set -e
+          set -Eeuo pipefail
 
-          NEW_IMAGE="ghcr.io/${{ github.repository }}:${{ github.sha }}"
-          PREVIOUS_IMAGE=$(docker inspect --format='{{.Image}}' ludo-app)
+          IMAGE="ghcr.io/${{ github.repository }}:${{ github.sha }}"
+          UPSTREAM="/etc/nginx/conf.d/ludo-upstream.conf"
 
-          echo "Previous image: $PREVIOUS_IMAGE"
-          echo "Deploying: $NEW_IMAGE"
+          ACTIVE_PORT=$(sudo sed -nE 's/^[[:space:]]*server 127\.0\.0\.1:([0-9]+);.*/\1/p' "$UPSTREAM" | head -n 1)
 
-          docker pull "$NEW_IMAGE"
+          if [ "$ACTIVE_PORT" = "4173" ]; then
+            NEW_PORT=4174
+            NEW_CONTAINER="ludo-green"
+          elif [ "$ACTIVE_PORT" = "4174" ]; then
+            NEW_PORT=4173
+            NEW_CONTAINER="ludo-app"
+          else
+            echo "Unknown active port: $ACTIVE_PORT"
+            exit 1
+          fi
 
-          docker rm -f ludo-app
+          echo "Current live port: $ACTIVE_PORT"
+          echo "New deployment port: $NEW_PORT"
+
+          docker pull "$IMAGE"
+
+          docker rm -f "$NEW_CONTAINER" 2>/dev/null || true
+
+          if ! docker run -d \
+            --name "$NEW_CONTAINER" \
+            -p "127.0.0.1:${NEW_PORT}:4173" \
+            --restart unless-stopped \
+            "$IMAGE"; then
+            docker rm -f "$NEW_CONTAINER" 2>/dev/null || true
+            exit 1
+          fi
+
+          HEALTHY=false
+
+          for i in $(seq 1 15); do
+            if curl -fsS "http://127.0.0.1:${NEW_PORT}" > /dev/null; then
+              HEALTHY=true
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$HEALTHY" != "true" ]; then
+            echo "New container health check failed!"
+            docker rm -f "$NEW_CONTAINER" || true
+            exit 1
+          fi
+
+          echo "New container is healthy!"
+
+          sudo cp "$UPSTREAM" /tmp/ludo-upstream.backup
 
           rollback() {
-            echo "Deployment failed. Restoring previous version..."
-            docker rm -f ludo-app 2>/dev/null || true
-            docker run -d \
-              --name ludo-app \
-              -p 127.0.0.1:4173:4173 \
-              --restart unless-stopped \
-              "$PREVIOUS_IMAGE"
+            echo "Restoring previous Nginx configuration..."
+            sudo cp /tmp/ludo-upstream.backup "$UPSTREAM"
+            sudo nginx -t
+            sudo systemctl reload nginx
+            docker rm -f "$NEW_CONTAINER" || true
           }
 
-          if docker run -d \
-            --name ludo-app \
-            -p 127.0.0.1:4173:4173 \
-            --restart unless-stopped \
-            "$NEW_IMAGE"; then
+          printf 'upstream ludo_backend {\n    server 127.0.0.1:%s;\n}\n' "$NEW_PORT" | sudo tee "$UPSTREAM" > /dev/null
 
-            sleep 10
-
-            if curl -fsS http://127.0.0.1:4173 > /dev/null; then
-              echo "Deployment successful!"
-            else
-              rollback
-              exit 1
-            fi
-
-          else
+          if ! sudo nginx -t; then
             rollback
             exit 1
           fi
 
-      - name: Verify deployment
-        run: |
-          curl -f http://127.0.0.1:4173
+          if ! sudo systemctl reload nginx; then
+            rollback
+            exit 1
+          fi
+
+          sleep 3
+
+          if ! curl -fsS http://127.0.0.1/ > /dev/null; then
+            echo "Live verification failed!"
+            rollback
+            exit 1
+          fi
+
+          echo "Blue-Green deployment successful!"
+          echo "Live port: $NEW_PORT"
