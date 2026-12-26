@@ -72,29 +72,50 @@ jobs:
           sudo cp "$UPSTREAM" "$BACKUP"
 
           rollback_on_failure() {
-            STATUS=$?
-            trap - EXIT
+              STATUS=$?
+              trap - EXIT
 
-            if [ "$STATUS" -ne 0 ]; then
-              echo "Deployment failed. Starting automatic rollback..."
+              if [ "$STATUS" -ne 0 ]; then
+                echo "DEPLOYMENT FAILED: Starting automatic rollback..."
 
-              if [ "$SWITCH_STARTED" = "true" ]; then
-                sudo cp "$BACKUP" "$UPSTREAM"
+                if [ "$SWITCH_STARTED" = "true" ]; then
 
-                if sudo nginx -t; then
-                  sudo systemctl reload nginx
-                  echo "Previous Nginx configuration restored."
+                  echo "Restoring previous Nginx configuration..."
+
+                  if sudo cp "$BACKUP" "$UPSTREAM"; then
+
+                    if sudo nginx -t; then
+
+                      if sudo systemctl reload nginx; then
+                        echo "SUCCESS: Previous configuration restored."
+                      else
+                        echo "CRITICAL: Nginx reload failed during rollback."
+                        echo "Check Nginx manually: sudo systemctl status nginx"
+                      fi
+
+                    else
+                      echo "CRITICAL: Restored Nginx configuration is invalid."
+                      echo "Check backup: $BACKUP"
+                    fi
+
+                  else
+                    echo "CRITICAL: Could not restore Nginx backup."
+                    echo "Manual recovery required."
+                  fi
+
                 else
-                  echo "CRITICAL: Restored Nginx configuration failed validation."
+                  echo "Traffic was not switched. Previous live version remains active."
                 fi
+
+                if [ -n "$NEW_CONTAINER" ]; then
+                  docker rm -f "$NEW_CONTAINER" 2>/dev/null || true
+                  echo "Failed deployment container cleanup attempted."
+                fi
+
+                echo "Rollback procedure finished."
               fi
 
-              if [ -n "$NEW_CONTAINER" ]; then
-                docker rm -f "$NEW_CONTAINER" 2>/dev/null || true
-              fi
-            fi
-
-            exit "$STATUS"
+              exit "$STATUS"
           }
 
           trap rollback_on_failure EXIT
