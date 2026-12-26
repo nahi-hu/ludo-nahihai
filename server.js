@@ -17,6 +17,9 @@ const MIME_TYPES = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
 };
 
 function sendJson(res, statusCode, data) {
@@ -183,6 +186,8 @@ export function createAppServer(roomManager = new RoomManager()) {
       const ext = path.extname(fullPath).toLowerCase();
       res.writeHead(200, {
         'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'Content-Length': data.length,
+        'Accept-Ranges': 'bytes',
         'Cache-Control': 'no-cache',
       });
       res.end(data);

@@ -4,6 +4,7 @@ import {
   OUTER_TRACK,
   HOME_STRETCH,
   YARD_SLOTS,
+  SAFE_TRACK_INDICES,
   STAR_ONLY_INDICES,
   createInitialState,
   getCurrentPlayer,
@@ -14,6 +15,7 @@ import {
   chooseBestBotMove,
 } from './engine.js';
 import { sound } from './sound.js';
+import { soundManager } from './soundManager.js';
 
 // New Gemstone Palette (mapped cleanly onto engine color IDs)
 const COLOR_HEX = {
@@ -44,6 +46,12 @@ const homePlayerName = document.getElementById('home-player-name');
 const statWins = document.getElementById('stat-wins');
 const statMatches = document.getElementById('stat-matches');
 const homeSoundBtn = document.getElementById('home-sound-btn');
+
+const resumeBanner = document.getElementById('resume-banner');
+const resumeTitle = document.getElementById('resume-title');
+const resumeSub = document.getElementById('resume-sub');
+const resumeGameBtn = document.getElementById('resume-game-btn');
+const dismissResumeBtn = document.getElementById('dismiss-resume-btn');
 
 const homeVsAi = document.getElementById('home-vs-ai');
 const homePassPlay = document.getElementById('home-pass-play');
@@ -105,7 +113,16 @@ const optAutoMove = document.getElementById('opt-auto-move');
 const setupError = document.getElementById('setup-error');
 
 const rulesModal = document.getElementById('rules-modal');
+const exitConfirmModal = document.getElementById('exit-confirm-modal');
+const exitConfirmMessage = document.getElementById('exit-confirm-message');
+const closeExitConfirm = document.getElementById('close-exit-confirm');
+const cancelExitBtn = document.getElementById('cancel-exit-btn');
+const confirmExitBtn = document.getElementById('confirm-exit-btn');
+
 const victoryModal = document.getElementById('victory-modal');
+const confettiLayer = document.getElementById('confetti-layer');
+const winnerPawnShowcase = document.getElementById('winner-pawn-showcase');
+const victoryTitle = document.getElementById('victory-title');
 const victorySubtitle = document.getElementById('victory-subtitle');
 const standingsList = document.getElementById('standings-list');
 const victorySetupBtn = document.getElementById('victory-setup-btn');
@@ -183,9 +200,14 @@ function getDefaultConfigs() {
 let lastConfigs = getDefaultConfigs();
 let lastOptions = { threeSixesForfeit: true, autoMoveSingle: false };
 let gameState = createInitialState(lastConfigs, lastOptions);
+let localMatchInProgress = false;
 let isAnimating = false;
 let botTimer = null;
 let sessionId = 0;
+let celebratedSessionId = null;
+
+// Saved online room metadata for rejoining after exiting to menu
+let pendingRejoin = null; // { roomCode, playerId, color, status, turnNumber }
 
 // Online multiplayer runtime state
 const online = {
@@ -214,15 +236,48 @@ function humanThinkDelay() {
   return Math.max(250, base + jitter);
 }
 
+function renderResumeBanner() {
+  if (pendingRejoin && pendingRejoin.roomCode && pendingRejoin.playerId) {
+    resumeBanner.hidden = false;
+    const seatLabel = pendingRejoin.color
+      ? COLOR_META[pendingRejoin.color]?.label || pendingRejoin.color
+      : 'Player';
+    if (pendingRejoin.status === 'LOBBY') {
+      resumeTitle.textContent = `Room ${pendingRejoin.roomCode} Lobby`;
+      resumeSub.textContent = `Seat: ${seatLabel} — rejoin your room lobby`;
+      resumeGameBtn.textContent = 'Rejoin Room';
+    } else {
+      const turnText = pendingRejoin.turnNumber ? ` · Turn ${pendingRejoin.turnNumber}` : '';
+      resumeTitle.textContent = `Room ${pendingRejoin.roomCode} Running`;
+      resumeSub.textContent = `Seat: ${seatLabel}${turnText} — tap to rejoin match`;
+      resumeGameBtn.textContent = 'Rejoin Game';
+    }
+    return;
+  }
+
+  if (localMatchInProgress && gameState && gameState.phase !== 'GAME_OVER') {
+    const current = getCurrentPlayer(gameState);
+    resumeBanner.hidden = false;
+    resumeTitle.textContent = 'Game in Progress';
+    resumeSub.textContent = `Turn ${gameState.turnNumber} · ${current.name}'s turn`;
+    resumeGameBtn.textContent = 'Resume Game';
+    return;
+  }
+
+  resumeBanner.hidden = true;
+}
+
 function showHomeScreen() {
   homeScreen.hidden = false;
   gameScreen.hidden = true;
   renderProfileUi();
+  renderResumeBanner();
 }
 
 function showGameScreen() {
   homeScreen.hidden = true;
   gameScreen.hidden = false;
+  resumeBanner.hidden = true;
 }
 
 function canLocalUserAct() {
@@ -800,7 +855,6 @@ async function animateTokenHop(color, tokenIndex, fromProgress, toProgress, hopM
   if (tokenEl) tokenEl.classList.add('is-hopping');
 
   if (fromProgress < 0) {
-    sound.playSpawn();
     renderTokens({ color, tokenIndex, progress: 0 });
     const [r, c] = getTokenCoords(color, tokenIndex, 0);
     if (tokenEl) {
@@ -813,7 +867,6 @@ async function animateTokenHop(color, tokenIndex, fromProgress, toProgress, hopM
   } else {
     for (let p = fromProgress + 1; p <= toProgress; p++) {
       if (!activeCheck()) return;
-      sound.playHop(p - fromProgress);
       renderTokens({ color, tokenIndex, progress: p });
       const [r, c] = getTokenCoords(color, tokenIndex, p);
       spawnStepRipple(color, r, c);
@@ -872,7 +925,7 @@ async function performLocalRoll() {
   diceFace.dataset.value = String(result.diceValue);
 
   if (result.outcome === 'FORFEIT_THREE_SIXES') {
-    sound.playSkip();
+    soundManager.playTurnPass();
     addLog(`${player.name} rolled three 6s in a row — turn forfeited!`, player.color);
     setStatus(`${player.name} rolled three 6s!`, 'Turn forfeited to next player.');
     await sleep(speed.postSkip);
@@ -883,7 +936,7 @@ async function performLocalRoll() {
   }
 
   if (result.outcome === 'NO_MOVES') {
-    sound.playSkip();
+    soundManager.playTurnPass();
     addLog(`${player.name} rolled ${result.diceValue} (no legal moves).`, player.color);
     setStatus(`${player.name} rolled ${result.diceValue}`, 'No legal moves available.');
     await sleep(speed.postSkip);
@@ -934,6 +987,12 @@ async function executeLocalMove(tokenIndex) {
   renderHud();
 
   const speed = getSpeed();
+  // Always play token_move_sound.mp3 once when token movement starts (not once per step),
+  // regardless of dice number or final outcome. Special events interrupt it on landing.
+  if (!move.spawned) {
+    soundManager.playTokenMove();
+  }
+
   await animateTokenHop(
     player.color,
     tokenIndex,
@@ -956,8 +1015,8 @@ async function executeLocalMove(tokenIndex) {
   renderHud();
 
   if (outcome.gameOver) {
+    localMatchInProgress = false;
     recordMatchResult(gameState.winners[0]);
-    sound.playVictory();
     showVictoryModal();
     return;
   }
@@ -981,17 +1040,24 @@ async function executeLocalMove(tokenIndex) {
 }
 
 function logMoveOutcome(player, move, outcome, rolledSteps) {
+  const moveSoundKey = soundManager.resolveMoveSoundKey(move, SAFE_TRACK_INDICES);
+
+  // Special event sounds take priority and play once on landing (normal move already played on start).
+  if (moveSoundKey !== 'TOKEN_MOVE') {
+    soundManager.playMoveSound(move, SAFE_TRACK_INDICES);
+  }
+
   if (move.captures.length > 0) {
-    sound.playCapture();
     const victimNames = move.captures
       .map((c) => gameState.players[c.playerIndex]?.name || COLOR_META[c.color].label)
       .join(', ');
     addLog(`⚔ ${player.name} captured ${victimNames}! Bonus roll!`, player.color);
   } else if (move.reachedHome) {
-    sound.playHome();
     addLog(`🏠 ${player.name} brought a pawn Home!`, player.color);
   } else if (move.spawned) {
     addLog(`${player.name} rolled 6 and deployed a pawn.`, player.color);
+  } else if (moveSoundKey === 'TOKEN_SAFE') {
+    addLog(`★ ${player.name} reached a safe point (${rolledSteps} step${rolledSteps === 1 ? '' : 's'}).`, player.color);
   } else {
     addLog(`${player.name} moved ${rolledSteps} step${rolledSteps === 1 ? '' : 's'}.`, player.color);
   }
@@ -1060,11 +1126,13 @@ function startNewLocalGame(configs, options, navigateToBoard = true) {
   clearTimeout(botTimer);
   sessionId += 1;
   isAnimating = false;
+  localMatchInProgress = true;
   lastConfigs = structuredClone(configs);
   lastOptions = { ...options };
   toggleAutoMove.checked = Boolean(options.autoMoveSingle);
 
   gameState = createInitialState(lastConfigs, lastOptions);
+  clearConfetti();
   fxLayer.innerHTML = '';
   eventLog.innerHTML = '';
   previewLayer.innerHTML = '';
@@ -1080,6 +1148,7 @@ function startNewLocalGame(configs, options, navigateToBoard = true) {
 
   if (navigateToBoard) {
     showGameScreen();
+    soundManager.playGameStart();
   }
 }
 
@@ -1099,20 +1168,45 @@ async function apiRequest(url, method = 'GET', body = null) {
   return data;
 }
 
-function saveOnlineSession() {
+function saveOnlineSession(exitedToMenu = false) {
   if (online.active && online.roomCode && online.playerId) {
     sessionStorage.setItem(
       SESSION_STORAGE_KEY,
-      JSON.stringify({ roomCode: online.roomCode, playerId: online.playerId })
+      JSON.stringify({
+        roomCode: online.roomCode,
+        playerId: online.playerId,
+        exitedToMenu: Boolean(exitedToMenu),
+      })
+    );
+  } else if (pendingRejoin && pendingRejoin.roomCode && pendingRejoin.playerId) {
+    sessionStorage.setItem(
+      SESSION_STORAGE_KEY,
+      JSON.stringify({
+        roomCode: pendingRejoin.roomCode,
+        playerId: pendingRejoin.playerId,
+        exitedToMenu: true,
+      })
     );
   } else {
     sessionStorage.removeItem(SESSION_STORAGE_KEY);
   }
 }
 
-function disconnectOnline(notifyServer = true) {
+function disconnectOnline(notifyServer = true, keepRejoin = false) {
   const code = online.roomCode;
   const pid = online.playerId;
+
+  if (keepRejoin && online.active && code && pid && online.room && online.room.status !== 'FINISHED') {
+    pendingRejoin = {
+      roomCode: code,
+      playerId: pid,
+      color: online.myColor,
+      status: online.room.status,
+      turnNumber: online.room.gameState?.turnNumber || null,
+    };
+  } else if (!keepRejoin) {
+    pendingRejoin = null;
+  }
 
   if (online.eventSource) {
     online.eventSource.close();
@@ -1125,7 +1219,7 @@ function disconnectOnline(notifyServer = true) {
   online.myColor = null;
   online.room = null;
   online.queue = Promise.resolve();
-  saveOnlineSession();
+  saveOnlineSession(keepRejoin);
 
   if (notifyServer && code && pid) {
     fetch(`/api/rooms/${code}/leave`, {
@@ -1143,6 +1237,7 @@ function connectToRoomStream(roomCode, playerId, myColor, room) {
   clearTimeout(botTimer);
   sessionId += 1;
   isAnimating = false;
+  pendingRejoin = null;
 
   online.active = true;
   online.roomCode = roomCode;
@@ -1150,7 +1245,7 @@ function connectToRoomStream(roomCode, playerId, myColor, room) {
   online.myColor = myColor;
   online.room = room;
   online.queue = Promise.resolve();
-  saveOnlineSession();
+  saveOnlineSession(false);
 
   const es = new EventSource(
     `/api/rooms/${encodeURIComponent(roomCode)}/events?playerId=${encodeURIComponent(playerId)}`
@@ -1241,6 +1336,7 @@ async function handleOnlineMatchStarted(room) {
   showGameScreen();
   isAnimating = false;
   gameState = room.gameState;
+  clearConfetti();
   fxLayer.innerHTML = '';
   eventLog.innerHTML = '';
   previewLayer.innerHTML = '';
@@ -1252,6 +1348,7 @@ async function handleOnlineMatchStarted(room) {
 
   const first = getCurrentPlayer(gameState);
   addLog(`Online match started in room ${room.code}!`, first.color);
+  soundManager.playGameStart();
   promptOnlineTurnStatus();
 }
 
@@ -1282,7 +1379,7 @@ async function handleOnlineDiceRolled(payload) {
   gameState = payload.room.gameState;
 
   if (payload.outcome === 'FORFEIT_THREE_SIXES') {
-    sound.playSkip();
+    soundManager.playTurnPass();
     addLog(`${actorName} rolled three 6s in a row — turn forfeited!`, payload.actorColor);
     setStatus(`${actorName} rolled three 6s!`, 'Turn forfeited to next player.');
     await sleep(1000);
@@ -1293,7 +1390,7 @@ async function handleOnlineDiceRolled(payload) {
   }
 
   if (payload.outcome === 'NO_MOVES') {
-    sound.playSkip();
+    soundManager.playTurnPass();
     addLog(`${actorName} rolled ${payload.diceValue} (no legal moves).`, payload.actorColor);
     setStatus(`${actorName} rolled ${payload.diceValue}`, 'No legal moves available.');
     await sleep(1000);
@@ -1326,6 +1423,12 @@ async function handleOnlineTokenMoved(payload) {
   previewLayer.innerHTML = '';
   renderHud();
 
+  // Always play token_move_sound.mp3 once when token movement starts (not once per step).
+  // Special events interrupt it immediately on landing.
+  if (!payload.move.spawned) {
+    soundManager.playTokenMove();
+  }
+
   await animateTokenHop(
     payload.actorColor,
     payload.tokenIndex,
@@ -1353,7 +1456,6 @@ async function handleOnlineTokenMoved(payload) {
 
   if (payload.outcome.gameOver) {
     recordMatchResult(gameState.winners[0]);
-    sound.playVictory();
     showVictoryModal();
     return;
   }
@@ -1609,19 +1711,72 @@ function applyPreset(preset) {
   }
 }
 
+function clearConfetti() {
+  if (confettiLayer) {
+    confettiLayer.innerHTML = '';
+  }
+}
+
+function spawnConfetti() {
+  if (!confettiLayer) return;
+  clearConfetti();
+  const colors = ['#ff3b6b', '#00d28a', '#ffaa00', '#00b0ff', '#fde047', '#c084fc', '#ffffff'];
+  const shapes = ['', 'is-circle', 'is-ribbon'];
+  const count = window.innerWidth < 600 ? 48 : 80;
+  const frag = document.createDocumentFragment();
+
+  for (let i = 0; i < count; i++) {
+    const el = document.createElement('span');
+    const shape = shapes[i % shapes.length];
+    el.className = shape ? `confetti-piece ${shape}` : 'confetti-piece';
+    el.style.left = `${(Math.random() * 100).toFixed(2)}%`;
+    el.style.background = colors[i % colors.length];
+    el.style.setProperty('--dur', `${(3.2 + Math.random() * 2.8).toFixed(2)}s`);
+    el.style.setProperty('--delay', `${(Math.random() * 2.4).toFixed(2)}s`);
+    el.style.setProperty('--drift', `${(Math.random() * 120 - 60).toFixed(0)}px`);
+    el.style.setProperty('--spin', `${(360 + Math.random() * 720).toFixed(0)}deg`);
+    frag.appendChild(el);
+  }
+  confettiLayer.appendChild(frag);
+}
+
 function showVictoryModal() {
+  // Ensure the winner celebration and sound fire only once per match session
+  if (celebratedSessionId === sessionId && !victoryModal.hidden) {
+    return;
+  }
+  const isFirstShow = celebratedSessionId !== sessionId;
+  celebratedSessionId = sessionId;
+
   const winnerColor = gameState.winners[0];
   const winner = gameState.players.find((p) => p.color === winnerColor);
+  const isUserWinner = online.active
+    ? winnerColor === online.myColor
+    : winner?.type === 'human';
+
+  if (victoryTitle) {
+    victoryTitle.textContent = isUserWinner
+      ? 'Congratulations! You Won!'
+      : winner
+      ? `${winner.name} Won the Match!`
+      : 'Match Complete!';
+  }
+
   victorySubtitle.textContent = winner
-    ? `${winner.name} claims 1st Place!`
+    ? `${winner.name} (${COLOR_META[winner.color]?.label || winner.color}) claims 1st Place!`
     : 'All positions settled!';
+
+  if (winnerPawnShowcase) {
+    winnerPawnShowcase.innerHTML = winner ? buildPawnSvg(winner.color, 'win') : '';
+  }
 
   const sorted = [...gameState.players].sort((a, b) => (a.finishedRank ?? 99) - (b.finishedRank ?? 99));
   standingsList.innerHTML = sorted
     .map((p, i) => {
       const medal = ['🥇', '🥈', '🥉', '4️⃣'][i] || `#${i + 1}`;
+      const rowCls = i === 0 ? 'standing-row is-winner' : 'standing-row';
       return `
-        <div class="standing-row">
+        <div class="${rowCls}">
           <div class="standing-left">
             <span>${medal}</span>
             <span class="color-swatch ${p.color}" style="width:14px;height:14px;"></span>
@@ -1644,12 +1799,19 @@ function showVictoryModal() {
     victoryRematchBtn.disabled = false;
   }
 
+  if (isFirstShow) {
+    spawnConfetti();
+    // Plays assets/sounds/winner_sound.mp3 if present; gracefully skips if missing
+    soundManager.playWinner();
+  }
+
   victoryModal.hidden = false;
 }
 
 function toggleSoundState() {
   const next = !sound.enabled;
   sound.setEnabled(next);
+  soundManager.setEnabled(next);
   soundIcon.textContent = next ? '🔊' : '🔇';
   homeSoundBtn.querySelector('.sound-emoji').textContent = next ? '🔊' : '🔇';
   btnSound.querySelector('.btn-label').textContent = next ? 'Sound On' : 'Muted';
@@ -1657,6 +1819,59 @@ function toggleSoundState() {
 }
 
 // Home Screen Listeners
+resumeGameBtn.addEventListener('click', async () => {
+  if (pendingRejoin && pendingRejoin.roomCode && pendingRejoin.playerId) {
+    try {
+      resumeGameBtn.disabled = true;
+      const data = await apiRequest(
+        `/api/rooms/${encodeURIComponent(pendingRejoin.roomCode)}/join`,
+        'POST',
+        { playerId: pendingRejoin.playerId }
+      );
+      connectToRoomStream(data.roomCode, data.playerId, data.color, data.room);
+      if (data.room.status === 'PLAYING' || data.room.status === 'FINISHED') {
+        onlineModal.hidden = true;
+        showGameScreen();
+      } else {
+        openOnlineModal();
+      }
+    } catch (err) {
+      pendingRejoin = null;
+      saveOnlineSession(false);
+      renderResumeBanner();
+      onlineError.textContent = err.message || 'Could not rejoin room.';
+      onlineError.hidden = false;
+      openOnlineModal();
+    } finally {
+      resumeGameBtn.disabled = false;
+    }
+    return;
+  }
+
+  if (localMatchInProgress && gameState && gameState.phase !== 'GAME_OVER') {
+    showGameScreen();
+    renderTokens();
+    renderHud();
+    promptNextLocalTurn();
+  }
+});
+
+dismissResumeBtn.addEventListener('click', () => {
+  if (pendingRejoin && pendingRejoin.roomCode && pendingRejoin.playerId) {
+    const { roomCode, playerId } = pendingRejoin;
+    pendingRejoin = null;
+    saveOnlineSession(false);
+    fetch(`/api/rooms/${encodeURIComponent(roomCode)}/leave`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId }),
+    }).catch(() => {});
+  } else {
+    localMatchInProgress = false;
+  }
+  renderResumeBanner();
+});
+
 homeVsAi.addEventListener('click', () => {
   startNewLocalGame(getPresetConfigs('1v3'), lastOptions, true);
 });
@@ -1725,15 +1940,55 @@ saveProfileBtn.addEventListener('click', () => {
 });
 
 // Game Screen Listeners
-btnHomeMenu.addEventListener('click', () => {
-  if (online.active) {
-    disconnectOnline(true);
-  }
+function performExitToMenu() {
+  exitConfirmModal.hidden = true;
   clearTimeout(botTimer);
   sessionId += 1;
   isAnimating = false;
+
+  if (online.active) {
+    const isFinished = !online.room || online.room.status === 'FINISHED';
+    // Keep seat alive on server so player can rejoin the running room from the Home Screen
+    disconnectOnline(isFinished, !isFinished);
+  } else if (gameState.phase === 'GAME_OVER') {
+    localMatchInProgress = false;
+  }
+  // If local game is still running, localMatchInProgress stays true so user can Resume
+
   showHomeScreen();
+}
+
+btnHomeMenu.addEventListener('click', () => {
+  const onlineRunning =
+    online.active && online.room && online.room.status === 'PLAYING' && gameState.phase !== 'GAME_OVER';
+  const localRunning =
+    !online.active && localMatchInProgress && gameState && gameState.phase !== 'GAME_OVER';
+
+  if (onlineRunning) {
+    exitConfirmMessage.innerHTML =
+      `Room <strong>${escapeHtml(online.roomCode)}</strong> is still running. ` +
+      `Do you want to exit to the main menu? You can rejoin the running game anytime from the menu.`;
+    exitConfirmModal.hidden = false;
+    return;
+  }
+
+  if (localRunning) {
+    exitConfirmMessage.textContent =
+      'You have a game in progress. Do you want to exit to the main menu? You can resume it anytime from the menu.';
+    exitConfirmModal.hidden = false;
+    return;
+  }
+
+  performExitToMenu();
 });
+
+closeExitConfirm.addEventListener('click', () => {
+  exitConfirmModal.hidden = true;
+});
+cancelExitBtn.addEventListener('click', () => {
+  exitConfirmModal.hidden = true;
+});
+confirmExitBtn.addEventListener('click', performExitToMenu);
 
 diceBtn.addEventListener('click', onDiceClick);
 
@@ -1908,25 +2163,36 @@ victoryRematchBtn.addEventListener('click', async () => {
     return;
   }
   victoryModal.hidden = true;
+  clearConfetti();
   startNewLocalGame(lastConfigs, lastOptions, true);
 });
 
 victorySetupBtn.addEventListener('click', () => {
   victoryModal.hidden = true;
+  clearConfetti();
+  localMatchInProgress = false;
   if (online.active) {
-    disconnectOnline(true);
+    disconnectOnline(true, false);
   }
   showHomeScreen();
 });
 
 // Keyboard shortcuts
 document.addEventListener('keydown', (e) => {
-  if (!setupModal.hidden || !rulesModal.hidden || !victoryModal.hidden || !onlineModal.hidden || !profileModal.hidden) {
+  if (
+    !setupModal.hidden ||
+    !rulesModal.hidden ||
+    !victoryModal.hidden ||
+    !onlineModal.hidden ||
+    !profileModal.hidden ||
+    !exitConfirmModal.hidden
+  ) {
     if (e.key === 'Escape') {
       setupModal.hidden = true;
       rulesModal.hidden = true;
       onlineModal.hidden = true;
       profileModal.hidden = true;
+      exitConfirmModal.hidden = true;
     }
     return;
   }
@@ -1962,6 +2228,24 @@ async function init() {
     try {
       const saved = JSON.parse(savedRaw);
       if (saved.roomCode && saved.playerId && (!urlRoom || urlRoom === saved.roomCode)) {
+        if (saved.exitedToMenu) {
+          // Verify room still exists and is running/lobby before showing Rejoin banner
+          const info = await apiRequest(`/api/rooms/${encodeURIComponent(saved.roomCode)}`);
+          const room = info.room;
+          if (room && room.status !== 'FINISHED') {
+            pendingRejoin = {
+              roomCode: saved.roomCode,
+              playerId: saved.playerId,
+              color: null,
+              status: room.status,
+              turnNumber: room.gameState?.turnNumber || null,
+            };
+            renderResumeBanner();
+          } else {
+            sessionStorage.removeItem(SESSION_STORAGE_KEY);
+          }
+          return;
+        }
         const data = await apiRequest(
           `/api/rooms/${encodeURIComponent(saved.roomCode)}/join`,
           'POST',
@@ -1982,4 +2266,16 @@ async function init() {
   }
 }
 
+// Unlock Web Audio API on the first user gesture so MP3 sounds play reliably
+// even after async dice/hop animations, during AI bot turns, and over online SSE.
+function setupAudioUnlock() {
+  const unlockOnce = () => {
+    soundManager.unlock();
+  };
+  document.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
+  document.addEventListener('keydown', unlockOnce, { once: true, passive: true });
+  document.addEventListener('touchstart', unlockOnce, { once: true, passive: true });
+}
+
+setupAudioUnlock();
 init();

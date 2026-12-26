@@ -123,6 +123,21 @@
       </div>
     </div>
 
+    <!-- Active Game Resume / Rejoin Banner -->
+    <div id="resume-banner" class="resume-banner" hidden>
+      <div class="resume-info">
+        <span class="live-dot" aria-hidden="true"></span>
+        <div class="resume-text">
+          <div id="resume-title" class="resume-title">Game in Progress</div>
+          <div id="resume-sub" class="resume-sub">Return to your running match anytime.</div>
+        </div>
+      </div>
+      <div class="resume-actions">
+        <button id="resume-game-btn" class="btn btn-accent btn-sm" type="button">Resume</button>
+        <button id="dismiss-resume-btn" class="btn btn-ghost btn-sm" type="button" title="Dismiss and leave">Dismiss</button>
+      </div>
+    </div>
+
     <!-- 2x2 Mode Arcade Grid (Plain White Minimal SVG Logos) -->
     <div class="mode-grid">
       <button id="home-vs-ai" class="mode-card card-ruby" type="button">
@@ -474,14 +489,38 @@
     </div>
   </div>
 
-  <!-- Victory Modal -->
-  <div id="victory-modal" class="modal-backdrop" hidden>
+  <!-- Exit Confirmation Modal -->
+  <div id="exit-confirm-modal" class="modal-backdrop" hidden>
+    <div class="modal-card exit-modal-card" role="dialog" aria-modal="true" aria-labelledby="exit-confirm-title">
+      <div class="modal-header">
+        <h2 id="exit-confirm-title">Exit Game?</h2>
+        <button id="close-exit-confirm" class="icon-btn" type="button" aria-label="Close confirmation">✕</button>
+      </div>
+      <p id="exit-confirm-message" class="exit-confirm-message">
+        You have a game in progress. Do you want to exit to the main menu?
+      </p>
+      <div class="modal-footer exit-modal-footer">
+        <button id="cancel-exit-btn" class="btn btn-ghost" type="button">Stay in Game</button>
+        <button id="confirm-exit-btn" class="btn btn-danger" type="button">Exit to Menu</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full-Screen Winner Celebration Overlay -->
+  <div id="victory-modal" class="modal-backdrop victory-overlay" hidden>
+    <div id="confetti-layer" class="confetti-layer" aria-hidden="true"></div>
+    <div class="winner-sunburst" aria-hidden="true"></div>
     <div class="modal-card victory-card" role="dialog" aria-modal="true" aria-labelledby="victory-title">
-      <div class="victory-trophy" aria-hidden="true">🏆</div>
-      <h2 id="victory-title">Match Complete!</h2>
+      <div class="winner-trophy-stage" aria-hidden="true">
+        <div class="trophy-glow"></div>
+        <div class="victory-trophy">🏆</div>
+      </div>
+      <div id="winner-pawn-showcase" class="winner-pawn-showcase" aria-hidden="true"></div>
+      <p id="winner-congrats-tag" class="winner-congrats-tag">VICTORY</p>
+      <h2 id="victory-title" class="winner-headline">Congratulations! You Won!</h2>
       <p id="victory-subtitle" class="victory-subtitle"></p>
       <div id="standings-list" class="standings-list"></div>
-      <div class="modal-footer">
+      <div class="modal-footer victory-footer">
         <button id="victory-setup-btn" class="btn btn-ghost" type="button">Main Menu</button>
         <button id="victory-rematch-btn" class="btn btn-primary" type="button">Play Rematch</button>
       </div>

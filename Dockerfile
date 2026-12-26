@@ -7,6 +7,7 @@ COPY --chown=node:node server.js ./
 COPY --chown=node:node index.html ./
 COPY --chown=node:node styles.css ./
 COPY --chown=node:node src/ ./src/
+COPY --chown=node:node assets/ ./assets/
 
 ENV NODE_ENV=production
 ENV PORT=4173
